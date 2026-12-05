@@ -71,14 +71,25 @@ Android 原生 + Flutter 实现：框选或涂抹水印区域，用 OpenCV 的 i
 **从 [Releases](https://github.com/Aetly-Chen/watermark/releases/latest) 页面下载**，选最新的 `.apk` 装到手机上即可。
 
 ```
-watermark-remover-v0.3.0-arm64.apk    91.3 MB
-SHA-256  150ffc184e7de3c45114587fabc989b38078a0b8cfcd66e3a1dc7a227d725942
+watermark-remover-v0.4.0-arm64.apk    91.4 MB
+SHA-256  f58eb6f7fac869bc3d1247f12b741b1f51fda19cd032649af79f0a11f6557417
 ```
 
 > 安装包**不放进 git 仓库**（单包约 91 MB，进版本控制会把这个仓库撑到几百 MB，
 > 每改一版就多一份副本）。仓库里只有源码，二进制走 Releases。
 > `dist/` 是本地构建产物的落地目录，已被 `.gitignore` 忽略 —— 你自己构建时产物仍在
 > 那个位置，只是不会污染提交。
+
+**v0.4.0 变更**
+
+- **精细 LaMa 端侧扩展模型按需下载**：新增 `LamaInpainter`、`ModelDownloadManager` 与 `OnnxSessionManager` 互斥会话管理，仅在用户主动选择「精细 LaMa」并触发下载时按需获取模型（`INTERNET` 权限仅用于此下载，修图全程本地离线）。
+- **半透明/浮雕剥离与边缘感知外扩**：新增 `translucent` 半透明/浮雕剥离模式、边缘感知膨胀（`edgeAwareGrow`）与纯涂抹选区收紧（`fineMask`）。
+- **主体保护画笔与选区交互升级**：新增「保护」画笔（`MaskTool.protect`）标记不可改动的主体区域，并优化选区画布与缩放交互。
+- **历史记录单条删除**：首页与历史记录列表卡片支持左滑删除及长按弹窗确认删除。
+
+**v0.3.1 变更**
+
+- **落地暖陶土设计系统并升级图片/视频对比交互**。
 
 **v0.3.0 变更**
 
