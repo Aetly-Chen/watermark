@@ -234,6 +234,67 @@ void main() {
     expect(find.text('今天 10:00'), findsOneWidget);
     expect(find.textContaining('1970'), findsNothing);
   });
+
+  group('单条删除（长按与左滑）', () {
+    testWidgets('长按记录弹出确认框：点取消不变，确认后从列表消失并清理缩略图', (tester) async {
+      final thumbnails = _SpyThumbnailsStore();
+      final items = [
+        item('a', thumbPath: '/tmp/a.jpg'),
+        item('b', thumbPath: '/tmp/b.jpg'),
+      ];
+      final store = MemoryHistoryStore(items);
+      await pumpHistory(
+        tester,
+        initial: items,
+        store: store,
+        thumbnails: thumbnails,
+      );
+
+      await tester.longPress(find.text('a.jpg'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除这条记录？'), findsOneWidget);
+
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('a.jpg'), findsOneWidget);
+      expect(store.writeCount, 0);
+
+      await tester.longPress(find.text('a.jpg'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('a.jpg'), findsNothing, reason: '删除后应从当前列表消失');
+      expect(find.text('b.jpg'), findsOneWidget);
+      expect(find.text('全部 1'), findsOneWidget);
+      expect(store.items.map((e) => e.id), ['b']);
+      expect(store.writeCount, 1);
+      expect(thumbnails.removedPaths, ['/tmp/a.jpg']);
+    });
+
+    testWidgets('向左滑动露出删除按钮，点击后从当前列表消失', (tester) async {
+      final items = [item('a'), item('b')];
+      final store = MemoryHistoryStore(items);
+      await pumpHistory(tester, initial: items, store: store);
+
+      expect(find.byKey(const ValueKey('history-delete-a')), findsNothing);
+
+      await tester.drag(find.text('a.jpg'), const Offset(-100, 0));
+      await tester.pumpAndSettle();
+
+      final deleteButton = find.byKey(const ValueKey('history-delete-a'));
+      expect(deleteButton, findsOneWidget);
+
+      await tester.tap(deleteButton);
+      await tester.pumpAndSettle();
+
+      expect(find.text('a.jpg'), findsNothing);
+      expect(find.text('b.jpg'), findsOneWidget);
+      expect(find.text('全部 1'), findsOneWidget);
+      expect(store.items.map((e) => e.id), ['b']);
+      expect(store.writeCount, 1);
+    });
+  });
 }
 
 /// 只记「有没有被叫」，不碰文件系统。
@@ -241,9 +302,15 @@ class _SpyThumbnailsStore extends ThumbnailStore {
   _SpyThumbnailsStore();
 
   int clearCalls = 0;
+  final List<String?> removedPaths = <String?>[];
 
   @override
   Future<void> clearAll() async {
     clearCalls++;
+  }
+
+  @override
+  Future<void> remove(String? path) async {
+    removedPaths.add(path);
   }
 }

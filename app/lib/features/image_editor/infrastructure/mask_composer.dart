@@ -12,6 +12,8 @@ class PreparedInput {
     required this.maskPath,
     required this.width,
     required this.height,
+    this.protectMaskPath,
+    this.fineBrush = false,
     this.exifSourcePath,
     this.isJpeg = false,
   });
@@ -20,6 +22,13 @@ class PreparedInput {
   final String maskPath;
   final int width;
   final int height;
+
+  /// 主体保护遮罩 PNG 路径（白色=受保护不可改动的像素，null 表示未标注保护区）。
+  final String? protectMaskPath;
+
+  /// true 表示纯涂抹精细标注（不含粗矩形框），原生侧据此收紧膨胀像素。
+  final bool fineBrush;
+
   final String? exifSourcePath;
   final bool isJpeg;
 }
@@ -81,9 +90,31 @@ class MaskComposer {
       final maskFile = File('${workDir.path}/mask_$taskId.png');
       final mask = await _renderMask(width, height, draft);
       try {
-        await maskFile.writeAsBytes(await _encode(mask, width, height), flush: true);
+        await maskFile.writeAsBytes(
+          await _encode(mask, width, height),
+          flush: true,
+        );
       } finally {
         mask.dispose();
+      }
+
+      String? protectMaskPath;
+      if (draft.hasProtect) {
+        final protectFile = File('${workDir.path}/protect_$taskId.png');
+        final protectMask = await _renderStrokesOnly(
+          width,
+          height,
+          draft.protectStrokes,
+        );
+        try {
+          await protectFile.writeAsBytes(
+            await _encode(protectMask, width, height),
+            flush: true,
+          );
+          protectMaskPath = protectFile.path;
+        } finally {
+          protectMask.dispose();
+        }
       }
 
       return PreparedInput(
@@ -91,6 +122,8 @@ class MaskComposer {
         maskPath: maskFile.path,
         width: width,
         height: height,
+        protectMaskPath: protectMaskPath,
+        fineBrush: draft.isBrushOnly,
         exifSourcePath: exifSourcePath,
         isJpeg: isJpeg,
       );
@@ -157,7 +190,6 @@ class MaskComposer {
     );
 
     const white = ui.Color(0xFFFFFFFF);
-    const black = ui.Color(0xFF000000);
 
     final rect = draft.rect;
     if (rect != null && rect.width > 0 && rect.height > 0) {
@@ -177,7 +209,37 @@ class MaskComposer {
       canvas.drawRect(pixelRect, ui.Paint()..color = white);
     }
 
-    for (final stroke in draft.strokes) {
+    _drawStrokes(canvas, width, height, draft.strokes);
+
+    return recorder.endRecording().toImage(width, height);
+  }
+
+  /// 只渲染笔迹层（用于生成主体保护遮罩 PNG）。
+  static Future<ui.Image> _renderStrokesOnly(
+    int width,
+    int height,
+    List<MaskStroke> strokes,
+  ) async {
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    final size = ui.Size(width.toDouble(), height.toDouble());
+    canvas.drawRect(
+      ui.Offset.zero & size,
+      ui.Paint()..color = const ui.Color(0xFF000000),
+    );
+    _drawStrokes(canvas, width, height, strokes);
+    return recorder.endRecording().toImage(width, height);
+  }
+
+  static void _drawStrokes(
+    ui.Canvas canvas,
+    int width,
+    int height,
+    List<MaskStroke> strokes,
+  ) {
+    const white = ui.Color(0xFFFFFFFF);
+    const black = ui.Color(0xFF000000);
+    for (final stroke in strokes) {
       if (stroke.points.isEmpty) continue;
       final paint = ui.Paint()
         ..color = stroke.erase ? black : white
@@ -202,8 +264,6 @@ class MaskComposer {
       }
       canvas.drawPath(path, paint);
     }
-
-    return recorder.endRecording().toImage(width, height);
   }
 
   static ui.Offset _toPixel(ui.Offset normalized, int width, int height) =>

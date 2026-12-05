@@ -139,6 +139,35 @@ class HistoryItems extends _$HistoryItems {
     }
   }
 
+  /// 删除单条记录并落盘，同时清理不再被引用的缩略图。
+  Future<void> remove(String id) async {
+    final removed = <HistoryItem>[];
+    final next = <HistoryItem>[];
+    for (final item in state) {
+      if (item.id == id) {
+        removed.add(item);
+      } else {
+        next.add(item);
+      }
+    }
+    if (removed.isEmpty) return;
+
+    state = List<HistoryItem>.unmodifiable(next);
+    await ref.read(historyStoreProvider).write(state);
+
+    final activeThumbs = state
+        .map((item) => item.thumbPath)
+        .whereType<String>()
+        .toSet();
+    final store = ref.read(thumbnailStoreProvider);
+    for (final old in removed) {
+      final thumb = old.thumbPath;
+      if (thumb == null || thumb.isEmpty) continue;
+      if (activeThumbs.contains(thumb)) continue;
+      unawaited(store.remove(thumb));
+    }
+  }
+
   Future<void> clear() async {
     if (state.isEmpty) return;
     final hadThumbs = state.any((item) => item.thumbPath != null);

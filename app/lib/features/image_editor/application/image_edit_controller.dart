@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../core/format/sizes.dart';
+import '../../../core/media/ai_model_manager.dart';
 import '../../../core/media/gallery_saver.dart';
 import '../../../core/media/thumbnail_store.dart';
 import '../../../core/processing/local_basic_image_processor.dart';
@@ -32,12 +33,22 @@ part 'image_edit_controller.g.dart';
 class ImageEditState {
   const ImageEditState({
     this.source,
+    this.initialSource,
     this.sourceName,
     this.imageSize,
+    this.editRound = 1,
     this.draft = const MaskDraft.empty(),
     this.tool = MaskTool.rect,
     this.brushSize = 26,
     this.radius = 8,
+    this.repairMethod = ImageRepairMethod.auto,
+    this.lamaInstalled = false,
+    this.lamaSizeBytes = 0,
+    this.lamaEstimatedBytes = 208000000,
+    this.lamaDownloading = false,
+    this.lamaDownloadedBytes = 0,
+    this.lamaTotalBytes = 0,
+    this.lamaError,
     this.resultPath,
     this.busy = false,
     this.error,
@@ -50,33 +61,51 @@ class ImageEditState {
 
   final Uint8List? source;
 
+  /// 首次导入时的原始图片字节（连续多轮「继续精修」时，对比视图左侧始终显示最初原图）。
+  final Uint8List? initialSource;
+
   /// 原始文件名（相册选的原名 / 示例图名）。历史记录要用它当标题。
   final String? sourceName;
 
   /// 原图像素尺寸（不是显示尺寸）
   final Size? imageSize;
 
-  /// 遮罩草稿：框 + 涂抹笔迹，坐标全部归一化。
-  ///
-  /// 原来这里只有一个 `Rect?`，而原型上是「画笔涂抹 / 橡皮擦 / 矩形 / 清除」四个工具 ——
-  /// 水印形状本来就不都是方的，只给矩形等于把「涂」这个核心交互删了。
+  /// 当前修复轮次（1 = 首轮；点「继续精修」后基于上轮成果递增）。
+  final int editRound;
+
+  /// 遮罩草稿：框 + 水印笔迹 + 主体保护笔迹，坐标全部归一化。
   final MaskDraft draft;
 
-  /// 当前工具。默认**矩形** —— 跟原型一致（`data-tool="rect"` 带 `on` 类）。
-  /// 先给最粗粒度、最好理解的那个；涂抹是精修手段，不是入口。
+  /// 当前工具。默认**矩形** —— 跟原型一致。
   final MaskTool tool;
 
-  /// 画笔直径（逻辑像素，和原型滑块的 8..60 对应）。
-  ///
-  /// 存显示单位而不是归一化值，是因为这个值的含义是「手指按下去多粗」，
-  /// 换算成归一化宽度需要画布的实际渲染宽度 —— 那是画布自己的事（见 `SelectionCanvas`）。
+  /// 画笔直径（逻辑像素，4..60）。
   final double brushSize;
 
-  /// 修复半径（像素）。原型上「修复强度」默认 **标准 · 8 px**。
-  ///
-  /// ⚠ 历史质量数字（`outside_mae=3.51` 等）都是 6 px 测的，8 px 没有复测过 ——
-  /// 集成测试里仍然显式钉 6，免得基准悄悄漂。
+  /// 修复半径（像素）。默认 **标准 · 8 px**。
   final int radius;
+
+  /// 修复引擎模式：快速 AI（MI-GAN）/ 精细 LaMa（按需下载）/ 半透明水印（反向扣除）。
+  final ImageRepairMethod repairMethod;
+
+  /// LaMa 精细模型是否已在本地就绪。
+  final bool lamaInstalled;
+
+  /// 已落盘的 LaMa 模型字节数。
+  final int lamaSizeBytes;
+
+  /// 未下载时的预计模型字节数。
+  final int lamaEstimatedBytes;
+
+  /// 是否正在下载 LaMa 模型。
+  final bool lamaDownloading;
+
+  /// 当前已下载字节数 / 服务端返回的总字节数。
+  final int lamaDownloadedBytes;
+  final int lamaTotalBytes;
+
+  /// 模型下载/删除失败提示。
+  final String? lamaError;
 
   final String? resultPath;
   final bool busy;
@@ -98,19 +127,47 @@ class ImageEditState {
   bool get hasImage => source != null;
   bool get hasResult => resultPath != null;
 
+  /// LaMa 下载进度（0..1，未知总大小时返回 null）。
+  double? get lamaDownloadProgress {
+    if (!lamaDownloading) return null;
+    if (lamaTotalBytes <= 0) return null;
+    return (lamaDownloadedBytes / lamaTotalBytes).clamp(0.0, 1.0);
+  }
+
+  /// 当前模式是否缺少待下载模型。
+  bool get needsLamaDownload =>
+      repairMethod == ImageRepairMethod.lama && !lamaInstalled;
+
   /// 能不能点「开始修复」。判定标准在 `MaskDraft.hasMask`，
-  /// 起草稿时 UI 用的是同一个 —— 两处各写一遍迟早分叉。
-  bool get canRun => draft.hasMask && !busy && source != null;
+  /// 若选择了未下载的精细 LaMa 模型，需要先下载就绪再修。
+  bool get canRun =>
+      draft.hasMask &&
+      !busy &&
+      !lamaDownloading &&
+      !needsLamaDownload &&
+      source != null;
+
   bool get canSave => resultPath != null && !saving && savedUri == null;
 
   ImageEditState copyWith({
     Uint8List? source,
+    Uint8List? initialSource,
     String? sourceName,
     Size? imageSize,
+    int? editRound,
     MaskDraft? draft,
     MaskTool? tool,
     double? brushSize,
     int? radius,
+    ImageRepairMethod? repairMethod,
+    bool? lamaInstalled,
+    int? lamaSizeBytes,
+    int? lamaEstimatedBytes,
+    bool? lamaDownloading,
+    int? lamaDownloadedBytes,
+    int? lamaTotalBytes,
+    String? lamaError,
+    bool clearLamaError = false,
     String? resultPath,
     bool? busy,
     String? error,
@@ -126,13 +183,23 @@ class ImageEditState {
   }) {
     return ImageEditState(
       source: source ?? this.source,
+      initialSource: initialSource ?? this.initialSource,
       sourceName: sourceName ?? this.sourceName,
       imageSize: imageSize ?? this.imageSize,
+      editRound: editRound ?? this.editRound,
       draft: clearDraft ? const MaskDraft.empty() : (draft ?? this.draft),
       undoDepth: undoDepth ?? this.undoDepth,
       tool: tool ?? this.tool,
       brushSize: brushSize ?? this.brushSize,
       radius: radius ?? this.radius,
+      repairMethod: repairMethod ?? this.repairMethod,
+      lamaInstalled: lamaInstalled ?? this.lamaInstalled,
+      lamaSizeBytes: lamaSizeBytes ?? this.lamaSizeBytes,
+      lamaEstimatedBytes: lamaEstimatedBytes ?? this.lamaEstimatedBytes,
+      lamaDownloading: lamaDownloading ?? this.lamaDownloading,
+      lamaDownloadedBytes: lamaDownloadedBytes ?? this.lamaDownloadedBytes,
+      lamaTotalBytes: lamaTotalBytes ?? this.lamaTotalBytes,
+      lamaError: clearLamaError ? null : (lamaError ?? this.lamaError),
       resultPath: clearResult ? null : (resultPath ?? this.resultPath),
       busy: busy ?? this.busy,
       error: clearError ? null : (error ?? this.error),
@@ -198,7 +265,19 @@ class ImageEditController extends _$ImageEditController {
     frame.image.dispose();
     codec.dispose();
 
-    state = ImageEditState(source: bytes, sourceName: name, imageSize: size);
+    _undo.clear();
+    _gestureStart = null;
+    state = ImageEditState(
+      source: bytes,
+      initialSource: bytes,
+      sourceName: name,
+      imageSize: size,
+      editRound: 1,
+      repairMethod: state.repairMethod,
+      lamaInstalled: state.lamaInstalled,
+      lamaSizeBytes: state.lamaSizeBytes,
+      lamaEstimatedBytes: state.lamaEstimatedBytes,
+    );
   }
 
   /// 画布把「用户刚改完的草稿」整份交上来。
@@ -231,8 +310,108 @@ class ImageEditController extends _$ImageEditController {
   }
 
   void setBrushSize(double size) {
-    // 原型滑块 8..60；夹一下，避免外部传 0 导致笔迹宽度归零（画不出东西还没报错）
+    // 支持 4..80：配合双指放大可做到细笔画像素级描边
     state = state.copyWith(brushSize: size.clamp(4.0, 80.0));
+  }
+
+  /// 切换图片修复引擎模式（快速 AI / 精细 LaMa / 半透明水印）。
+  void setRepairMethod(ImageRepairMethod method) {
+    if (method == state.repairMethod) return;
+    state = state.copyWith(
+      repairMethod: method,
+      clearResult: true,
+      clearError: true,
+      clearLamaError: true,
+    );
+    if (method == ImageRepairMethod.lama && !state.lamaDownloading) {
+      unawaited(refreshLamaStatus());
+    }
+  }
+
+  /// 向原生查询 LaMa 精细模型是否已在本地就绪。
+  Future<void> refreshLamaStatus() async {
+    try {
+      final status = await ref.read(aiModelManagerProvider).getStatus();
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        lamaInstalled: status.installed,
+        lamaSizeBytes: status.sizeBytes,
+        lamaEstimatedBytes: status.estimatedBytes,
+      );
+    } on Object catch (error) {
+      debugPrint('[model] 查询 LaMa 状态失败：$error');
+    }
+  }
+
+  /// 按需下载 LaMa 精细模型（支持实时进度回调与原子落盘校验）。
+  Future<void> downloadLamaModel({String? customUrl}) async {
+    if (state.lamaDownloading || state.busy) return;
+    state = state.copyWith(
+      lamaDownloading: true,
+      lamaDownloadedBytes: 0,
+      lamaTotalBytes: state.lamaEstimatedBytes,
+      clearLamaError: true,
+      clearError: true,
+    );
+    try {
+      final status = await ref.read(aiModelManagerProvider).download(
+        customUrl: customUrl,
+        onProgress: (downloaded, total) {
+          if (!ref.mounted) return;
+          state = state.copyWith(
+            lamaDownloadedBytes: downloaded,
+            lamaTotalBytes: total > 0 ? total : state.lamaEstimatedBytes,
+          );
+        },
+      );
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        lamaDownloading: false,
+        lamaInstalled: status.installed,
+        lamaSizeBytes: status.sizeBytes,
+        lamaEstimatedBytes: status.estimatedBytes,
+        clearLamaError: true,
+      );
+    } on ProcessingException catch (error) {
+      if (!ref.mounted) return;
+      final isCancelled = error.code == ProcessingErrorCode.cancelled;
+      state = state.copyWith(
+        lamaDownloading: false,
+        lamaError: isCancelled ? null : error.message,
+        clearLamaError: isCancelled,
+      );
+    } on Object catch (error) {
+      debugPrint('[model] 下载 LaMa 失败：$error');
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        lamaDownloading: false,
+        lamaError: '精细模型下载失败，请检查网络连接后重试。',
+      );
+    }
+  }
+
+  /// 取消正在进行的 LaMa 模型下载。
+  Future<void> cancelLamaDownload() async {
+    if (!state.lamaDownloading) return;
+    await ref.read(aiModelManagerProvider).cancelDownload();
+  }
+
+  /// 删除本地已下载的 LaMa 模型释放手机存储空间。
+  Future<void> deleteLamaModel() async {
+    if (state.lamaDownloading || state.busy) return;
+    try {
+      final status = await ref.read(aiModelManagerProvider).delete();
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        lamaInstalled: status.installed,
+        lamaSizeBytes: status.sizeBytes,
+        clearLamaError: true,
+      );
+    } on Object catch (error) {
+      debugPrint('[model] 删除 LaMa 失败：$error');
+      if (!ref.mounted) return;
+      state = state.copyWith(lamaError: '删除精细模型失败，请稍后重试。');
+    }
   }
 
   /// 撤销栈：每项是「一次手势**开始前**」的草稿快照。
@@ -282,8 +461,8 @@ class ImageEditController extends _$ImageEditController {
   }
 
   void clearDraft() {
-    // 空草稿没什么可清，也别往撤销栈里塞一份「清空 → 又是空」
-    if (state.draft.isEmpty) return;
+    // 既没有水印选区也没有保护笔迹时，不往撤销栈塞空快照
+    if (!state.draft.hasAnyAnnotation) return;
     _pushUndo(state.draft);
     state = state.copyWith(
       clearDraft: true,
@@ -313,10 +492,42 @@ class ImageEditController extends _$ImageEditController {
     );
   }
 
+  /// 将当前修复结果图作为下一轮输入画布继续局部补涂精修（适合大面积复杂浮雕水印分步清除）。
+  Future<void> continueFromResult() async {
+    final path = state.resultPath;
+    if (path == null || state.busy || state.saving) return;
+    try {
+      final bytes = await File(path).readAsBytes();
+      if (!ref.mounted) return;
+      _undo.clear();
+      _gestureStart = null;
+      state = state.copyWith(
+        source: bytes,
+        initialSource: state.initialSource ?? state.source,
+        editRound: state.editRound + 1,
+        undoDepth: 0,
+        clearDraft: true,
+        clearResult: true,
+        clearError: true,
+        clearSave: true,
+      );
+    } on Object catch (error) {
+      debugPrint('[image] 载入结果继续精修失败：$error');
+      if (!ref.mounted) return;
+      state = state.copyWith(error: '读取当前修复结果失败，请重试。');
+    }
+  }
+
   Future<void> run() async {
     final bytes = state.source;
     final draft = state.draft;
-    if (bytes == null || draft.isEmpty || state.busy) return;
+    if (bytes == null || draft.isEmpty || state.busy || state.lamaDownloading) {
+      return;
+    }
+    if (state.needsLamaDownload) {
+      state = state.copyWith(error: '精细模型（LaMa）尚未下载，请先点击下方按钮下载。');
+      return;
+    }
 
     state = state.copyWith(
       busy: true,
@@ -344,8 +555,10 @@ class ImageEditController extends _$ImageEditController {
           outputPath: '${workDir.path}/out_$taskId.$ext',
           mediaKind: MediaKind.image,
           plan: MaskPlan.fixed(maskPath: prepared.maskPath),
-          // 用户在「修复强度」里选的值，一路送到 Kotlin 的 inpaint
           radius: state.radius,
+          method: state.repairMethod.channelValue,
+          protectMaskPath: prepared.protectMaskPath,
+          fineMask: prepared.fineBrush,
           exifSourcePath: prepared.exifSourcePath,
         ),
       );
@@ -410,10 +623,8 @@ class ImageEditController extends _$ImageEditController {
               timeLabel: formatHistoryTime(now),
               metaLabel: meta,
               detail:
-                  // 说清楚这次是怎么圈的：涂过就是「涂抹」，只拖了框就是「框选」。
-                  // 历史里这两种的成品差别很大（涂抹贴合形状、框选会糊到框内的干净背景），
-                  // 用户回头看记录时应该能分辨。
-                  '${state.draft.strokes.any((s) => !s.erase) ? '涂抹' : '框选'}修复'
+                  '${state.draft.strokes.any((s) => !s.erase) ? '涂抹' : '框选'}'
+                  '${state.draft.hasProtect ? '+保护' : ''} · ${state.repairMethod.label}'
                   ' · 半径 ${state.radius} px'
                   ' · 用时 ${(result.elapsed.inMilliseconds / 1000).toStringAsFixed(1)} s',
               createdAt: now.millisecondsSinceEpoch,

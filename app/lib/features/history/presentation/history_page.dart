@@ -111,11 +111,13 @@ class HistoryPage extends ConsumerWidget {
                     itemBuilder: (context, index) {
                       final item = items[index];
                       return HistoryTile(
+                        key: ValueKey(item.id),
                         item: item,
                         onTap: () => context.pushNamed(
                           AppRoutes.historyDetailName,
                           pathParameters: {'id': item.id},
                         ),
+                        onDelete: () => deleteHistoryRecord(context, ref, item),
                       );
                     },
                   ),

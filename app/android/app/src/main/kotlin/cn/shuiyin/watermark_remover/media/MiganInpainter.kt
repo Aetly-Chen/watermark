@@ -38,15 +38,14 @@ object MiganInpainter {
     const val EXPECTED_MODEL_BYTES = 28_079_181L
 
     /** 多块涂抹/选区合并成同一推理簇的最大间距（像素）。 */
-    private const val CLUSTER_MERGE_GAP = 96
+    private const val CLUSTER_MERGE_GAP = 64
 
     /** 局部上下文最小建议尺寸与单次推理最大边长上限（防高分辨率选区 OOM）。 */
     private const val MIN_CONTEXT_EDGE = 512
     private const val MIN_INFER_EDGE = 64
     private const val MAX_INFER_EDGE = 1024
 
-    @Volatile
-    private var cachedSession: OrtSession? = null
+    private const val SESSION_KEY = "migan"
 
     /** 检查 APK 资产或本地缓存中是否具备完整的 MI-GAN 模型文件。 */
     fun isAvailable(context: Context): Boolean {
@@ -76,6 +75,8 @@ object MiganInpainter {
         mask: Mat,
         growPx: Int = 5,
         featherPx: Int = 4,
+        protectMask: Mat? = null,
+        edgeAwareGrow: Boolean = true,
     ): Mat {
         require(srcBgr.type() == CvType.CV_8UC3) {
             "MiganInpainter 只接受 8UC3 BGR，收到 type=${srcBgr.type()}"
@@ -91,19 +92,27 @@ object MiganInpainter {
         var workMask: Mat? = null
         try {
             Imgproc.threshold(mask, binaryMask, 127.0, 255.0, Imgproc.THRESH_BINARY)
+            if (protectMask != null) {
+                ImageProcessor.subtractProtectMask(binaryMask, protectMask)
+            }
             if (Core.countNonZero(binaryMask) == 0) {
                 return srcBgr.clone()
             }
 
-            // 膨胀掩膜：彻底包住文字抗锯齿、边缘半透明光晕及压缩块效应
-            val clampedGrow = growPx.coerceIn(2, 12)
-            val kSize = (clampedGrow * 2 + 1).toDouble()
-            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(kSize, kSize))
-            val grown = Mat()
-            try {
-                Imgproc.dilate(binaryMask, grown, kernel)
-            } finally {
-                kernel.release()
+            // 边缘阻断膨胀：向外包住水印抗锯齿与振铃，但遇到强主体轮廓或保护区立即停止
+            val clampedGrow = growPx.coerceIn(0, 12)
+            val grown = if (clampedGrow > 0) {
+                if (edgeAwareGrow) {
+                    ImageProcessor.edgeAwareDilateMask(srcBgr, binaryMask, clampedGrow, protectMask)
+                } else {
+                    val dilated = ImageProcessor.dilateMaskEllipse(binaryMask, clampedGrow)
+                    if (protectMask != null) {
+                        ImageProcessor.subtractProtectMask(dilated, protectMask)
+                    }
+                    dilated
+                }
+            } else {
+                binaryMask.clone()
             }
             workMask = grown
 
@@ -120,6 +129,7 @@ object MiganInpainter {
                     session = session,
                     srcBgr = srcBgr,
                     workMask = grown,
+                    protectMask = protectMask,
                     outBgr = out,
                     clusterBox = clusterBox,
                     featherPx = clampedFeather,
@@ -132,15 +142,9 @@ object MiganInpainter {
         }
     }
 
-    /** 释放 ONNX 会话资源（正常生命周期内可长期复用）。 */
+    /** 释放 ONNX 会话资源（正常生命周期内由 OnnxSessionManager 互斥复用）。 */
     fun closeSession() {
-        synchronized(this) {
-            try {
-                cachedSession?.close()
-            } catch (_: Throwable) {
-            }
-            cachedSession = null
-        }
+        OnnxSessionManager.releaseIfActive(SESSION_KEY)
     }
 
     /** 提取并合并邻近的掩膜连通域外接矩形，避免多处水印互相拉低推理清晰度。 */
@@ -239,6 +243,7 @@ object MiganInpainter {
         session: OrtSession,
         srcBgr: Mat,
         workMask: Mat,
+        protectMask: Mat?,
         outBgr: Mat,
         clusterBox: Rect,
         featherPx: Int,
@@ -248,9 +253,11 @@ object MiganInpainter {
 
         val srcSub = srcBgr.submat(cropRect)
         val maskSub = workMask.submat(cropRect)
+        val protectSub = protectMask?.submat(cropRect)
         val outSub = outBgr.submat(cropRect)
         val cropBgr = srcSub.clone()
         val cropMask = maskSub.clone()
+        val cropProtect = protectSub?.clone()
         var paddedBgr: Mat? = null
         var paddedMask: Mat? = null
         var feedBgr: Mat? = null
@@ -333,8 +340,15 @@ object MiganInpainter {
                 fullRestored
             }
             try {
-                // 仅在掩膜与窄羽化带内将 AI 修复结果融回原图，掩膜外 100% 保留原始像素
-                blendMaskedRegion(cropBgr, cropRestored, cropMask, outSub, featherPx)
+                // 仅在掩膜与窄羽化带内将 AI 修复结果融回原图，保护区与掩膜外 100% 保留原始像素
+                ImageProcessor.blendMaskedRegion(
+                    src = cropBgr,
+                    repaired = cropRestored,
+                    mask = cropMask,
+                    dst = outSub,
+                    featherPx = featherPx,
+                    protectMask = cropProtect,
+                )
             } finally {
                 if (cropRestored !== fullRestored) cropRestored.release()
             }
@@ -345,8 +359,10 @@ object MiganInpainter {
             if (feedMask !== paddedMask && feedMask !== cropMask) feedMask?.release()
             paddedBgr?.release()
             paddedMask?.release()
+            cropProtect?.release()
             cropBgr.release()
             cropMask.release()
+            protectSub?.release()
             srcSub.release()
             maskSub.release()
             outSub.release()
@@ -445,72 +461,10 @@ object MiganInpainter {
         }
     }
 
-    /** 仅将 `mask` 与 `featherPx` 窄过渡带内的 AI 输出写回 `dst`，外部像素保持原样零改动。 */
-    private fun blendMaskedRegion(
-        src: Mat,
-        repaired: Mat,
-        mask: Mat,
-        dst: Mat,
-        featherPx: Int,
-    ) {
-        if (featherPx <= 0) {
-            repaired.copyTo(dst, mask)
-            return
-        }
-        val alpha = Mat()
-        val alpha3 = Mat()
-        val srcF = Mat()
-        val repF = Mat()
-        val delta = Mat()
-        val scaled = Mat()
-        val blended = Mat()
-        try {
-            mask.convertTo(alpha, CvType.CV_32F, 1.0 / 255.0)
-            val k = (featherPx * 2 + 1).toDouble()
-            Imgproc.GaussianBlur(alpha, alpha, Size(k, k), 0.0)
-            // 保证原掩膜内部严格为 1.0，防止边缘模糊反过来把水印像素带回洞内
-            alpha.setTo(Scalar(1.0), mask)
-            Core.merge(listOf(alpha, alpha, alpha), alpha3)
-
-            src.convertTo(srcF, CvType.CV_32FC3)
-            repaired.convertTo(repF, CvType.CV_32FC3)
-            Core.subtract(repF, srcF, delta)
-            Core.multiply(delta, alpha3, scaled)
-            Core.add(srcF, scaled, blended)
-            blended.convertTo(dst, CvType.CV_8UC3)
-        } finally {
-            alpha.release()
-            alpha3.release()
-            srcF.release()
-            repF.release()
-            delta.release()
-            scaled.release()
-            blended.release()
-        }
-    }
-
     private fun getOrCreateSession(context: Context): OrtSession {
-        cachedSession?.let { return it }
-        synchronized(this) {
-            cachedSession?.let { return it }
-            val modelFile = ensureModelFile(context)
-            val env = OrtEnvironment.getEnvironment()
-            val options = OrtSession.SessionOptions()
-            try {
-                // 手机端关闭 CPU Arena 内存池：同速下峰值内存从 +132MB 压降到 +14MB
-                options.setCPUArenaAllocator(false)
-                options.setIntraOpNumThreads(
-                    Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
-                )
-                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                val session = env.createSession(modelFile.absolutePath, options)
-                cachedSession = session
-                Log.i(TAG, "MI-GAN 会话初始化完成: ${modelFile.absolutePath}")
-                return session
-            } finally {
-                options.close()
-            }
-        }
+        val modelFile = ensureModelFile(context)
+        // 统一委托给 OnnxSessionManager 互斥管理（内部强制 setCPUArenaAllocator(false)）
+        return OnnxSessionManager.acquire(SESSION_KEY, modelFile.absolutePath)
     }
 
     private fun ensureModelFile(context: Context): File {

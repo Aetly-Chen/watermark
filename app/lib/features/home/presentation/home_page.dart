@@ -129,11 +129,13 @@ class HomePage extends ConsumerWidget {
             ),
           for (final item in recent) ...[
             HistoryTile(
+              key: ValueKey(item.id),
               item: item,
               onTap: () => context.pushNamed(
                 AppRoutes.historyDetailName,
                 pathParameters: {'id': item.id},
               ),
+              onDelete: () => deleteHistoryRecord(context, ref, item),
             ),
             const SizedBox(height: AppTokens.gapS),
           ],

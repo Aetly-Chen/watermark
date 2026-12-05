@@ -17,6 +17,19 @@ enum OutputQuality {
   final String label;
 }
 
+/// 图片去水印引擎模式。
+enum ImageRepairMethod {
+  auto('快速 AI', 'auto', '内置 MI-GAN，速度快，适合常见水印'),
+  lama('精细 LaMa', 'lama', '按需下载高精度模型，复杂主体轮廓与直线更自然'),
+  translucent('半透明/浮雕', 'translucent', '不挖洞双极性剥离半透明及 3D 浮雕水印，保住红白等高对比折角');
+
+  const ImageRepairMethod(this.label, this.channelValue, this.description);
+
+  final String label;
+  final String channelValue;
+  final String description;
+}
+
 /// 一次处理请求。
 ///
 /// 注意 `plan` 是 [MaskPlan] 而不是单个 maskPath —— 见 mask_plan.dart 的注释。
@@ -33,6 +46,9 @@ class ProcessingRequest {
     this.refineMask = false,
     this.radius,
     this.exifSourcePath,
+    this.method = 'auto',
+    this.protectMaskPath,
+    this.fineMask = false,
   });
 
   final String taskId;
@@ -47,29 +63,26 @@ class ProcessingRequest {
   final OutputQuality outputQuality;
 
   /// 修复半径（像素）的**显式覆盖**。null = 按质量档位推导。
-  ///
-  /// 一开始它只由 [outputQuality] 推导，界面上没有任何入口 ——
-  /// 而原型上明明有「修复强度」这一项。参数在引擎里早就通了，差的是一个滑块。
   final int? radius;
 
-  /// Telea 的邻域半径。越大填得越「干净」，但周围细节会被一起抹平。
+  /// Telea 的邻域半径 / AI 路径的外扩强度参考。
   int get inpaintRadius =>
       radius ?? (outputQuality == OutputQuality.high ? 8 : 6);
 
   /// 是否在框内细分 Mask（**默认关**）。
-  ///
-  /// 实测结论（2026-10-17，华为 JER-AN10）：对 `cafe.jpg` 用一个大十倍的框，
-  /// 细分把 Mask 从 28728 px 缩到 9996 px（34%），但**水印条带之外的改动像素
-  /// 一点没少（3356 → 3356）**。原因是判据假设「高频 = 水印」，而木纹背景同样高频：
-  /// 细分删掉的是平坦区域（那些地方修了本来也看不出来），真正造成涂抹的高频纹理全被留下。
-  ///
-  /// 所以它现在是**实验开关**，不是功能：留着是因为管道（参数、阈值、三道保险、A/B 用例）
-  /// 在做「文字级检测」时可以直接复用；真要用它解决问题，判据得换成
-  /// top-hat / 笔画宽度 / 连通域长宽比这类文字特征，或者直接上 LaMa。
   final bool refineMask;
 
   /// 原始 JPEG 文件路径（非空时，原生侧输出 JPEG 并复制拍摄时间、GPS 等 EXIF 元数据）。
   final String? exifSourcePath;
+
+  /// 原生修复引擎路由标识：`auto`（MI-GAN）/ `lama` / `translucent` / `telea`。
+  final String method;
+
+  /// 主体保护遮罩 PNG 路径（白色=绝对不可改动的主体像素）。
+  final String? protectMaskPath;
+
+  /// true 表示纯精细笔刷涂抹（无粗矩形框），原生侧自动收紧膨胀半径。
+  final bool fineMask;
 
   Map<String, Object?> toChannelMap() => <String, Object?>{
     'taskId': taskId,
@@ -77,8 +90,10 @@ class ProcessingRequest {
     'maskPath': plan.staticMaskPath,
     'outputPath': outputPath,
     'radius': inpaintRadius,
-    'method': 'auto',
+    'method': method,
     'refine': refineMask,
+    'fineMask': fineMask,
+    if (protectMaskPath != null) 'protectMaskPath': protectMaskPath,
     if (exifSourcePath != null) 'exifSourcePath': exifSourcePath,
   };
 }

@@ -43,8 +43,10 @@ class MediaBridge(
 
     private val channel = MethodChannel(messenger, CHANNEL_NAME)
     private val executor = Executors.newSingleThreadExecutor()
+    private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cancelledTasks = ConcurrentHashMap<String, AtomicBoolean>()
+    private val cancelledDownloads = ConcurrentHashMap<String, AtomicBoolean>()
 
     /** 保存到相册前要它去申请权限；不传就是「没有申请能力」，只在 API ≤ 28 会用到。 */
     private var permissionDelegate: WritePermissionDelegate? = null
@@ -57,7 +59,9 @@ class MediaBridge(
     fun dispose() {
         channel.setMethodCallHandler(null)
         executor.shutdownNow()
+        downloadExecutor.shutdownNow()
         cancelledTasks.clear()
+        cancelledDownloads.clear()
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -69,6 +73,14 @@ class MediaBridge(
             "extractVideoFrame" -> handleExtractFrame(call, result)
             "repairVideo" -> handleRepairVideo(call, result)
             "motionSelfTest" -> handleMotionSelfTest(call, result)
+            "getModelStatus" -> handleGetModelStatus(call, result)
+            "downloadModel" -> handleDownloadModel(call, result)
+            "deleteModel" -> handleDeleteModel(call, result)
+            "cancelModelDownload" -> {
+                val modelId = call.argument<String>("modelId") ?: ModelDownloadManager.MODEL_LAMA
+                cancelledDownloads.computeIfAbsent(modelId) { AtomicBoolean(false) }.set(true)
+                result.success(null)
+            }
             "cancel" -> {
                 val taskId = call.argument<String>("taskId")
                 if (taskId != null) {
@@ -322,6 +334,74 @@ class MediaBridge(
         }
     }
 
+    private fun handleGetModelStatus(call: MethodCall, result: MethodChannel.Result) {
+        val modelId = call.argument<String>("modelId") ?: ModelDownloadManager.MODEL_LAMA
+        downloadExecutor.execute {
+            try {
+                val status = ModelDownloadManager.getStatus(context, modelId)
+                mainHandler.post { result.success(status) }
+            } catch (e: Throwable) {
+                mainHandler.post { result.error(ERR_NATIVE, e.message, null) }
+            }
+        }
+    }
+
+    private fun handleDownloadModel(call: MethodCall, result: MethodChannel.Result) {
+        val modelId = call.argument<String>("modelId") ?: ModelDownloadManager.MODEL_LAMA
+        val customUrl = call.argument<String>("url")
+        val flag = AtomicBoolean(false)
+        cancelledDownloads[modelId] = flag
+
+        val replied = AtomicBoolean(false)
+        fun replyOnce(block: () -> Unit) {
+            if (replied.compareAndSet(false, true)) block()
+        }
+
+        downloadExecutor.execute {
+            try {
+                val status = ModelDownloadManager.download(
+                    context = context,
+                    modelId = modelId,
+                    customUrl = customUrl,
+                    onProgress = { downloaded, total ->
+                        mainHandler.post {
+                            channel.invokeMethod(
+                                "onModelDownloadProgress",
+                                mapOf(
+                                    "modelId" to modelId,
+                                    "downloadedBytes" to downloaded,
+                                    "totalBytes" to total,
+                                ),
+                            )
+                        }
+                    },
+                    isCancelled = { flag.get() },
+                )
+                mainHandler.post { replyOnce { result.success(status) } }
+            } catch (e: ModelDownloadManager.DownloadCancelledException) {
+                mainHandler.post { replyOnce { result.error(ERR_CANCELLED, e.message, null) } }
+            } catch (e: Throwable) {
+                Log.e(TAG, "downloadModel failed model=$modelId: ${e.message}", e)
+                mainHandler.post { replyOnce { result.error(ERR_NATIVE, e.message, null) } }
+            } finally {
+                cancelledDownloads.remove(modelId)
+            }
+        }
+    }
+
+    private fun handleDeleteModel(call: MethodCall, result: MethodChannel.Result) {
+        val modelId = call.argument<String>("modelId") ?: ModelDownloadManager.MODEL_LAMA
+        downloadExecutor.execute {
+            try {
+                ModelDownloadManager.delete(context, modelId)
+                val status = ModelDownloadManager.getStatus(context, modelId)
+                mainHandler.post { result.success(status) }
+            } catch (e: Throwable) {
+                mainHandler.post { result.error(ERR_NATIVE, e.message, null) }
+            }
+        }
+    }
+
     private fun handleInpaint(call: MethodCall, result: MethodChannel.Result) {
         val taskId = call.argument<String>("taskId")
         val inputPath = call.argument<String>("inputPath")
@@ -331,6 +411,8 @@ class MediaBridge(
         val refine = call.argument<Boolean>("refine") ?: false
         val exifSourcePath = call.argument<String>("exifSourcePath")
         val method = call.argument<String>("method") ?: "auto"
+        val protectMaskPath = call.argument<String>("protectMaskPath")
+        val fineMask = call.argument<Boolean>("fineMask") ?: false
 
         if (inputPath == null || maskPath == null || outputPath == null) {
             result.error(ERR_UNSUPPORTED, "缺少 inputPath / maskPath / outputPath", null)
@@ -365,6 +447,8 @@ class MediaBridge(
                     exifSourcePath = exifSourcePath,
                     context = context,
                     method = method,
+                    protectMaskPath = protectMaskPath,
+                    fineMask = fineMask,
                 )
                 mainHandler.post { replyOnce { result.success(out) } }
             } catch (e: ImageProcessor.InvalidMaskException) {

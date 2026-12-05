@@ -12,6 +12,7 @@ class AppCard extends StatelessWidget {
     super.key,
     this.padding = const EdgeInsets.all(16),
     this.onTap,
+    this.onLongPress,
     this.color,
     this.borderColor,
   });
@@ -19,6 +20,7 @@ class AppCard extends StatelessWidget {
   final Widget child;
   final EdgeInsetsGeometry padding;
   final VoidCallback? onTap;
+  final VoidCallback? onLongPress;
   final Color? color;
   final Color? borderColor;
 
@@ -31,14 +33,16 @@ class AppCard extends StatelessWidget {
       border: Border.all(color: borderColor ?? t.line),
     );
     final inner = Padding(padding: padding, child: child);
+    final interactive = onTap != null || onLongPress != null;
 
     return Material(
       color: color ?? t.paper,
       borderRadius: radius,
       clipBehavior: Clip.antiAlias,
-      child: onTap != null
+      child: interactive
           ? InkWell(
               onTap: onTap,
+              onLongPress: onLongPress,
               borderRadius: radius,
               hoverColor: t.hoverTint,
               focusColor: t.hoverTint,

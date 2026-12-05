@@ -165,4 +165,34 @@ void main() {
 
     expect(find.text('处理详情'), findsOneWidget);
   });
+
+  testWidgets('最近处理支持长按弹出删除，确认后当前列表消失', (tester) async {
+    await pumpHome(tester, initial: [item('a'), item('b')]);
+
+    await tester.longPress(find.text('a.jpg'));
+    await tester.pumpAndSettle();
+    expect(find.text('删除这条记录？'), findsOneWidget);
+
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('a.jpg'), findsNothing);
+    expect(find.text('b.jpg'), findsOneWidget);
+  });
+
+  testWidgets('最近处理支持向左滑动露出删除按钮，点击后当前列表消失', (tester) async {
+    await pumpHome(tester, initial: [item('a'), item('b')]);
+
+    await tester.drag(find.text('a.jpg'), const Offset(-100, 0));
+    await tester.pumpAndSettle();
+
+    final deleteButton = find.byKey(const ValueKey('history-delete-a'));
+    expect(deleteButton, findsOneWidget);
+
+    await tester.tap(deleteButton);
+    await tester.pumpAndSettle();
+
+    expect(find.text('a.jpg'), findsNothing);
+    expect(find.text('b.jpg'), findsOneWidget);
+  });
 }

@@ -200,22 +200,29 @@ class VideoRepairer {
   }) async {
     final id = taskId ?? 'video-${DateTime.now().microsecondsSinceEpoch}';
 
-    // Kotlin 侧用 invokeMethod 反向推进度；没设 handler 时框架会静默忽略，不会报错。
+    // Kotlin 侧用 invokeMethod 反向推进度；通过共享分发器注册，避免顶掉模型下载回调。
     final listenProgress = onProgress != null;
+    final useSharedDispatcher = _channel.name == kMediaChannelName;
+    Future<dynamic> handleProgress(MethodCall call) async {
+      if (call.method != 'onVideoProgress') return null;
+      final args = call.arguments;
+      if (args is! Map || args['taskId'] != id) return null;
+      onProgress!(
+        args['phase'] == 'motion'
+            ? VideoRepairPhase.motion
+            : VideoRepairPhase.repair,
+        (args['done'] as num?)?.toInt() ?? 0,
+        (args['total'] as num?)?.toInt() ?? 0,
+      );
+      return null;
+    }
+
     if (listenProgress) {
-      _channel.setMethodCallHandler((call) async {
-        if (call.method != 'onVideoProgress') return null;
-        final args = call.arguments;
-        if (args is! Map || args['taskId'] != id) return null;
-        onProgress(
-          args['phase'] == 'motion'
-              ? VideoRepairPhase.motion
-              : VideoRepairPhase.repair,
-          (args['done'] as num?)?.toInt() ?? 0,
-          (args['total'] as num?)?.toInt() ?? 0,
-        );
-        return null;
-      });
+      if (useSharedDispatcher) {
+        MediaChannelDispatcher.addListener('onVideoProgress', handleProgress);
+      } else {
+        _channel.setMethodCallHandler(handleProgress);
+      }
     }
 
     try {
@@ -249,7 +256,13 @@ class VideoRepairer {
         detail: '平台通道未注册',
       );
     } finally {
-      if (listenProgress) _channel.setMethodCallHandler(null);
+      if (listenProgress) {
+        if (useSharedDispatcher) {
+          MediaChannelDispatcher.removeListener('onVideoProgress', handleProgress);
+        } else {
+          _channel.setMethodCallHandler(null);
+        }
+      }
     }
   }
 

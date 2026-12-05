@@ -80,6 +80,7 @@ const List<String> _ownPrefixes = <String>[
   'in_',
   'raw_',
   'mask_',
+  'protect_',
   'out_',
   'poster_',
   'result_',

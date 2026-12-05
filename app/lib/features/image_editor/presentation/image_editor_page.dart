@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/format/sizes.dart';
+import '../../../core/processing/processing_request.dart';
 import '../../../core/theme/app_tokens.dart';
 import '../../../core/widgets/app_button.dart';
 import '../../../core/widgets/app_card.dart';
@@ -78,6 +80,8 @@ class ImageEditorPage extends ConsumerWidget {
                               : '${state.imageSize!.width.toInt()} × ${state.imageSize!.height.toInt()}',
                         ),
                         _Meta(label: '遮罩', value: maskLabel(state)),
+                        if (state.editRound > 1)
+                          _Meta(label: '轮次', value: '第 ${state.editRound} 轮'),
                         if (state.elapsed != null)
                           Text(
                             '耗时 ${state.elapsed!.inMilliseconds} ms',
@@ -120,6 +124,14 @@ class ImageEditorPage extends ConsumerWidget {
                                 : () => controller.setTool(MaskTool.brush),
                           ),
                           MaskToolChip(
+                            icon: Icons.shield_outlined,
+                            label: '保护',
+                            selected: state.tool == MaskTool.protect,
+                            onTap: state.busy
+                                ? null
+                                : () => controller.setTool(MaskTool.protect),
+                          ),
+                          MaskToolChip(
                             icon: Icons.auto_fix_normal_outlined,
                             label: '橡皮',
                             selected: state.tool == MaskTool.eraser,
@@ -141,23 +153,49 @@ class ImageEditorPage extends ConsumerWidget {
                             icon: Icons.backspace_outlined,
                             label: '清除',
                             selected: false,
-                            onTap: state.busy || state.draft.isEmpty
+                            onTap: state.busy || !state.draft.hasAnyAnnotation
                                 ? null
                                 : controller.clearDraft,
                           ),
                         ],
                       ),
-                      // 画笔大小只在涂抹/橡皮下出现：矩形不需要它，
-                      // 一直摆在那儿会让人以为「框的大小」也能调。
+                      const SizedBox(height: 8),
+                      // 修复引擎模式切换：快速 AI / 精细 LaMa（按需下载）/ 半透明水印
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final method in ImageRepairMethod.values)
+                            MaskToolChip(
+                              icon: switch (method) {
+                                ImageRepairMethod.auto => Icons.bolt_rounded,
+                                ImageRepairMethod.lama =>
+                                  Icons.auto_awesome_outlined,
+                                ImageRepairMethod.translucent =>
+                                  Icons.layers_clear_outlined,
+                              },
+                              label: method.label,
+                              selected: state.repairMethod == method,
+                              onTap: state.busy || state.lamaDownloading
+                                  ? null
+                                  : () => controller.setRepairMethod(method),
+                            ),
+                        ],
+                      ),
+                      if (state.repairMethod == ImageRepairMethod.lama) ...[
+                        const SizedBox(height: 8),
+                        _LamaModelCard(state: state, controller: controller),
+                      ],
+                      // 画笔大小只在涂抹/保护/橡皮下出现：最小支持 4，配合双指放大像素级描边
                       if (state.tool != MaskTool.rect) ...[
                         const SizedBox(height: 4),
                         _SliderRow(
                           label: '笔宽',
                           valueLabel: '${state.brushSize.round()}',
                           value: state.brushSize,
-                          min: 8,
+                          min: 4,
                           max: 60,
-                          divisions: 26,
+                          divisions: 28,
                           onChanged: state.busy ? null : controller.setBrushSize,
                         ),
                       ],
@@ -210,20 +248,26 @@ class ImageEditorPage extends ConsumerWidget {
                     const SizedBox(width: 10),
                     Expanded(
                       child: AppButton(
-                        label: state.savedUri != null
-                            ? '已存入相册'
-                            : state.saving
-                            ? '保存中…'
-                            : '保存到相册',
-                        icon: state.savedUri == null
-                            ? Icons.download_rounded
-                            : Icons.check_rounded,
-                        onPressed: state.canSave
-                            ? controller.saveToGallery
-                            : null,
+                        label: '继续精修',
+                        variant: AppButtonVariant.secondary,
+                        onPressed: state.saving
+                            ? null
+                            : controller.continueFromResult,
                       ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 8),
+                AppButton(
+                  label: state.savedUri != null
+                      ? '已存入相册'
+                      : state.saving
+                      ? '保存中…'
+                      : '保存到相册',
+                  icon: state.savedUri == null
+                      ? Icons.download_rounded
+                      : Icons.check_rounded,
+                  onPressed: state.canSave ? controller.saveToGallery : null,
                 ),
                 if (state.savedUri != null) ...[
                   const SizedBox(height: 6),
@@ -307,7 +351,7 @@ class _CanvasArea extends StatelessWidget {
         key: ValueKey('compare-${state.resultPath}'),
         title: '图片对比',
         before: Image.memory(
-          state.source!,
+          state.initialSource ?? state.source!,
           fit: BoxFit.contain,
           gaplessPlayback: true,
         ),
@@ -424,11 +468,10 @@ class _ErrorBanner extends StatelessWidget {
 /// 不必为了断言一句话去渲染整个页面。
 String maskLabel(ImageEditState state) {
   final draft = state.draft;
-  if (draft.isEmpty) return '未标注';
-
   final size = state.imageSize;
   final rect = draft.rect;
   final brushCount = draft.strokes.where((s) => !s.erase).length;
+  final protectCount = draft.protectStrokes.where((s) => !s.erase).length;
 
   final parts = <String>[];
   if (rect != null && rect.width > 0 && rect.height > 0) {
@@ -442,8 +485,126 @@ String maskLabel(ImageEditState state) {
     }
   }
   if (brushCount > 0) parts.add('涂抹 $brushCount 笔');
+  if (protectCount > 0) parts.add('保护 $protectCount 笔');
   if (parts.isEmpty) return '未标注';
   return parts.join(' · ');
+}
+
+/// 精细模式（LaMa）按需下载与本地状态管理卡片。
+class _LamaModelCard extends StatelessWidget {
+  const _LamaModelCard({required this.state, required this.controller});
+
+  final ImageEditState state;
+  final ImageEditController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = AppTokens.of(context);
+    final progress = state.lamaDownloadProgress;
+
+    return AppCard(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      color: t.paper,
+      borderColor: t.line,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    state.lamaInstalled
+                        ? Icons.check_circle_outline_rounded
+                        : Icons.cloud_download_outlined,
+                    size: 16,
+                    color: state.lamaInstalled ? t.flameTxt : t.ink3,
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      state.lamaInstalled
+                          ? '精细模型已就绪（${formatBytes(state.lamaSizeBytes)}）'
+                          : state.lamaDownloading
+                          ? '正在下载精细模型…'
+                          : '需按需下载精细模型（约 ${formatBytes(state.lamaEstimatedBytes)}）',
+                      style: TextStyle(fontSize: 12, color: t.ink2),
+                    ),
+                  ),
+                ],
+              ),
+              if (state.lamaDownloading)
+                TextButton(
+                  onPressed: controller.cancelLamaDownload,
+                  style: TextButton.styleFrom(
+                    foregroundColor: t.flameTxt,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('取消'),
+                )
+              else if (state.lamaInstalled)
+                TextButton(
+                  onPressed: state.busy ? null : controller.deleteLamaModel,
+                  style: TextButton.styleFrom(
+                    foregroundColor: t.ink3,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('删除释放空间'),
+                )
+              else
+                TextButton(
+                  onPressed: state.busy ? null : controller.downloadLamaModel,
+                  style: TextButton.styleFrom(
+                    foregroundColor: t.flameTxt,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('下载精细模型'),
+                ),
+            ],
+          ),
+          if (state.lamaDownloading) ...[
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 4,
+                backgroundColor: t.line,
+                color: t.flame,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              progress == null
+                  ? '已下载 ${formatBytes(state.lamaDownloadedBytes)}'
+                  : '${(progress * 100).toStringAsFixed(0)}% · '
+                      '${formatBytes(state.lamaDownloadedBytes)} / '
+                      '${formatBytes(state.lamaTotalBytes)}',
+              style: TextStyle(fontSize: 11, color: t.ink3),
+            ),
+          ],
+          if (state.lamaError != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              state.lamaError!,
+              style: TextStyle(fontSize: 11.5, color: t.danger),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 }
 
 /// 一行「标签 + 滑块 + 当前值」。
